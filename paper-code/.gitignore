@@ -1,0 +1,46 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Python
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/*.pyc
+**/.claude/
+
+# Node / Hardhat
+**/node_modules/
+**/artifacts/
+**/cache/
+**/typechain-types/
+**/.env
+contracts/hardhat/results/
+contracts/hardhat/deployments/
+
+# Go outputs
+bft-experiment/outputs/
+
+# Besu runtime data
+contracts/network/.generated/
+contracts/network/node*/data/database/
+contracts/network/node*/data/DATABASE/
+contracts/network/node*/data/blockchain/
+contracts/network/node*/data/receipts/
+contracts/network/node*/data/caches/
+contracts/network/node*/data/LOCK
+contracts/network/node*/data/LOG
+contracts/network/node*/data/LOG.old.*
+contracts/network/node*/data/CURRENT
+contracts/network/node*/data/MANIFEST-*
+contracts/network/node*/data/OPTIONS-*
+contracts/network/node*/data/IDENTITY
+contracts/network/node*/data/*.sst
+contracts/network/node*/data/*.log
+contracts/network/node*/data/*.blob
+contracts/network/node*/data/DATABASE_METADATA.json
+contracts/network/node*/data/VERSION_METADATA.json
+contracts/network/node*/data/besu.networks
+contracts/network/node*/data/besu.ports

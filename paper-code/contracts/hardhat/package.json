@@ -1,0 +1,24 @@
+{
+  "name": "besu-qbft-contracts",
+  "version": "1.0.0",
+  "description": "Hardhat project for Besu QBFT lattice-signature contract experiments",
+  "scripts": {
+    "compile": "hardhat compile",
+    "test": "hardhat test",
+    "test:besu": "hardhat test --network besu",
+    "analyze": "hardhat run scripts/analyze-blocks.ts --network besu",
+    "deploy:smart": "hardhat run scripts/deploy-smart.ts --network besu",
+    "gas:measure": "hardhat run scripts/gas-measure.ts --network besu",
+    "benchmark:smart": "hardhat run scripts/benchmark-smart.ts --network besu"
+  },
+  "devDependencies": {
+    "@nomicfoundation/hardhat-toolbox": "^5.0.0",
+    "hardhat": "^2.22.0",
+    "typescript": "^5.0.0",
+    "ts-node": "^10.9.0",
+    "@types/node": "^20.0.0"
+  },
+  "dependencies": {
+    "dotenv": "^16.0.0"
+  }
+}

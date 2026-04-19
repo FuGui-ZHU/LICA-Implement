@@ -1,0 +1,22 @@
+[project]
+name = "exprience"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "annotated-types==0.7.0",
+    "cryptography",
+    "cytoolz==1.1.0",
+    "eth-hash==0.8.0",
+    "eth-typing==6.0.0",
+    "eth-utils==6.0.0",
+    "numpy==2.4.3",
+    "packaging==26.0",
+    "py-ecc==8.0.0",
+    "pydantic==2.12.5",
+    "pydantic_core==2.41.5",
+    "setuptools==82.0.1",
+    "toolz==1.1.0",
+    "typing-inspection==0.4.2",
+    "typing_extensions==4.15.0",
+    "wheel==0.46.3",
+]
