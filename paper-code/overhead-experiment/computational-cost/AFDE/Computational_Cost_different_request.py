@@ -129,4 +129,4 @@ if __name__ == "__main__":
         print(f"{q:<15} | {np.mean(ac_list):<15.4f} | {np.mean(aods_list):<15.4f} | {np.mean(apds_list):<15.4f} | {np.mean(total_list):<15.4f}")
 
     print("-" * 90)
-    print("Test conclusion: system throughput has been precisely quantified. Under high-pressure scenarios triggering atomic arbitration, the batch processing overhead of 11-round BFT and the on-chain O(Q)-level Pairing computation backlog constitute the core bottleneck.")
+    print("Measurement note: rows report mean overhead by request count for the configured atomic-arbitration workload.")

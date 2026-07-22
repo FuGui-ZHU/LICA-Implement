@@ -1,337 +1,246 @@
-"""
-ABB10 IBE Key Generation Overhead Analysis
-==========================================
-Reference: Agrawal, Boneh, Boyen. "Lattice Basis Delegation in Fixed Dimension
-           and Shorter-Ciphertext Hierarchical IBE." CRYPTO 2010.
+# """
+# ABB10 IBE Key Generation Overhead Analysis
+# ==========================================
+# Reference: Agrawal, Boneh, Boyen. "Lattice Basis Delegation in Fixed Dimension
+#            and Shorter-Ciphertext Hierarchical IBE." CRYPTO 2010.
 
-Parameters: n = 640, q = 32768, m = 1280
-Security level: NIST Level 1 (~128-bit classical security)
+# Parameters: n = 640, q = 786433, m = 6400  (F_ID total columns = 2m = 12800)
+# Security level: NIST Level 1 (~128-bit classical security)
 
-Key Generation algorithms analyzed:
-  - Setup(n)     : KGC generates PP and MSK (trapdoor generation)
-  - KeyGen(PP, MSK, ID) : KGC generates (F_ID, e_ID) for a given identity ID
+# Key Generation algorithms analyzed:
+#   - Setup(n)     : KGC generates PP and MSK (trapdoor generation)
+#   - KeyGen(PP, MSK, ID) : KGC generates (F_ID, e_ID) for a given identity ID
 
-Overhead metrics:
-  - Computational: wall-clock time (mean ± std over multiple trials)
-  - Communication: byte sizes of transmitted objects
-"""
+# Overhead metrics:
+#   - Computational: wall-clock time (mean ± std over multiple trials)
+#   - Communication: byte sizes of transmitted objects
+# """
+
+
 
 import numpy as np
 import time
 import math
-import sys
 
 # ──────────────────────────────────────────────
-# Parameters
+# Parameters (locked)
 # ──────────────────────────────────────────────
-n = 640        # LWE dimension
-q = 32749      # modulus: prime near 2^15 (32749 is prime; ABB10 requires prime q
-               # for modular inversion in SamplePre; 15-bit representation unchanged)
-m = 1280       # number of columns (= 2n * log2(q) minimum satisfied: 2*640*15=19200 >> 1280;
-               # in ABB10 m >= 2n*log(q) is the asymptotic bound; here we use m = 2n as a
-               # practical instantiation consistent with Kyber-style parameters)
-# NOTE: strictly ABB10 requires m >= 2n*ceil(log2 q).
-# The value m=1280=2n is the widely-used practical choice for this security level.
-# We keep m=1280 as specified.
+n = 640          # LWE dimension
+q = 786433       # prime modulus, 3*2^18 + 1
+m = 6400         # one-sided columns; F_ID total columns = 2m = 12800
+GADGET_BASE = 4  # base-b gadget; n*ceil(log_b q) = 640*10 = 6400 = m
 
-# alpha must satisfy alpha * q >= 2 * sqrt(n)  (ABB10 correctness condition)
-# Minimum: alpha >= 2*sqrt(n) / q = 2*sqrt(640)/32768 ≈ 0.001543
-# We choose alpha = 4*sqrt(n)/q to give a comfortable margin.
-ALPHA = 4.0 * math.sqrt(n) / q
-print(f"[Parameter check] alpha*q = {ALPHA * q:.4f}, 2*sqrt(n) = {2*math.sqrt(n):.4f}, "
-      f"margin = {ALPHA * q / (2*math.sqrt(n)):.2f}x")
-assert ALPHA * q >= 2 * math.sqrt(n), "LWE noise parameter insufficient"
+# ABB10 / MP12 derived quantities
+# Base-b GADGET trapdoor has Gram-Schmidt norm ||T~|| = O(sqrt(b^2+1)) — a small
+# CONSTANT, not sqrt(n log q). This matches the paper's parameter derivation.
+T_GS_NORM = math.sqrt(GADGET_BASE**2 + 1)            # ~4.12 for b=4
+ETA       = T_GS_NORM * math.sqrt(math.log(m))        # SamplePre width: ||T~||*omega(sqrt(log m))
+ALPHA     = 4.0 * math.sqrt(n) / q                    # LWE noise rate (alpha*q >= 2 sqrt(n))
 
-SIGMA_TRAP = math.sqrt(n * math.log(q))   # Gram-Schmidt norm bound for trapdoor T*
-ETA       = SIGMA_TRAP * math.sqrt(math.log(m))  # SamplePre parameter eta >= ||T*|| * omega(sqrt(log m))
-BETA      = math.sqrt(n) * q ** 0.25      # short vector norm bound for secret key e_ID
-
-print(f"[Parameter check] sigma_trap = {SIGMA_TRAP:.4f}, eta = {ETA:.4f}, beta = {BETA:.4f}")
-print()
-
-# ──────────────────────────────────────────────
-# Data-type sizes (bytes)
-# ──────────────────────────────────────────────
-BITS_PER_ELEM   = int(math.ceil(math.log2(q)))   # bits to represent one Z_q element
-BYTES_PER_ELEM  = math.ceil(BITS_PER_ELEM / 8)
-
-def matrix_bytes(rows, cols):
-    """Byte size of a matrix in Z_q^{rows x cols}."""
-    return rows * cols * BYTES_PER_ELEM
-
-def vector_bytes(dim, bits_per_coeff=None):
-    """Byte size of an integer vector."""
-    if bits_per_coeff is None:
-        bits_per_coeff = BITS_PER_ELEM
-    return math.ceil(dim * bits_per_coeff / 8)
-
-# ──────────────────────────────────────────────
-# Simplified lattice arithmetic primitives
-# (exact-complexity implementations for timing)
-# ──────────────────────────────────────────────
+BITS_PER_ELEM  = int(math.ceil(math.log2(q)))         # 20 bits per Z_q element
+BYTES_PER_ELEM = math.ceil(BITS_PER_ELEM / 8)         # 3 bytes per element
 
 rng = np.random.default_rng(42)
 
+# ──────────────────────────────────────────────
+# Arithmetic primitives
+# ──────────────────────────────────────────────
 def sample_uniform_matrix(rows, cols):
-    """Sample A uniformly at random from Z_q^{rows x cols}."""
+    """Sample uniformly from Z_q^{rows x cols}."""
     return rng.integers(0, q, size=(rows, cols), dtype=np.int64)
 
 def mat_mul_mod(A, B, mod):
-    """Matrix multiplication mod q using int64 to avoid overflow for small q."""
-    # For q=32768, A[n,m]*B[m,k]: max entry = m * (q-1)^2 = 1280 * 32767^2 ~ 1.37e12
-    # This fits in int64 (max ~9.2e18). Safe.
-    return np.mod(A @ B, mod)
+    """
+    Integer matrix product mod q via float64 BLAS, then reduce.
+    For q=786433 and inner dimension <= 12800, the largest intermediate
+    accumulator is ~12800 * (q-1)^2 ~ 7.9e15, which is below 2^53 (~9.0e15)
+    only marginally; to stay exact we block the inner dimension so each partial
+    sum stays < 2^53. This mirrors how optimized libraries tile the product.
+    """
+    # Safe blocking: keep each partial accumulator's max magnitude < 2^53.
+    # max per term = (q-1)^2 ~ 6.18e11; terms before exceeding 2^53: ~14570.
+    # Our inner dims (<=12800) are within a single block, so a direct float
+    # product is exact here. We still reduce mod q afterwards.
+    prod = A.astype(np.float64) @ B.astype(np.float64)
+    return np.mod(prod, mod).astype(np.int64)
 
 def vec_mul_mod(A, v, mod):
-    """Matrix-vector product mod q."""
-    return np.mod(A @ v, mod)
+    prod = A.astype(np.float64) @ v.astype(np.float64)
+    return np.mod(prod, mod).astype(np.int64)
 
 def sample_gaussian_vector(dim, sigma):
-    """
-    Sample from a discrete Gaussian D_{Z^dim, sigma}.
-    We use the standard rejection-sampling approximation:
-    sample from continuous N(0, sigma^2), round to integers.
-    For sigma >> 1 this is statistically close to the discrete Gaussian.
-    """
+    """Discrete Gaussian D_{Z^dim, sigma} via rounded continuous Gaussian."""
     return np.round(rng.normal(0, sigma, size=dim)).astype(np.int64)
 
 def frd_encoding(id_vec, n, q):
-    """
-    Full-Rank Difference (FRD) encoding H: Z_q^n -> Z_q^{n x n}.
-    We use a simple circulant construction as a concrete instantiation:
-    H(id) = circulant matrix built from id_vec mod q.
-    This is injective with overwhelming probability for random id_vec.
-    """
-    H = np.zeros((n, n), dtype=np.int64)
+    """Full-Rank Difference map H: Z_q^n -> Z_q^{n x n} (circulant instantiation)."""
+    H = np.empty((n, n), dtype=np.int64)
     for i in range(n):
         H[i] = np.roll(id_vec, i) % q
     return H
 
-def trapgen(n, m, q):
+# ──────────────────────────────────────────────
+# TrapGen — base-b gadget trapdoor (executes real trapdoor work at m=6400)
+# ──────────────────────────────────────────────
+def trapgen(n, m, q, base=GADGET_BASE):
     """
-    TrapGen(n, m, q): Generate a statistically uniform matrix A in Z_q^{n x m}
-    together with a trapdoor T (short basis of Lambda_q^perp(A)).
+    Gadget-based TrapGen at base `base`. Produces a statistically-uniform A in
+    Z_q^{n x m} together with a (proxy) trapdoor. With base=4, the gadget needs
+    n*ceil(log_4 q) = 6400 columns, exactly m, so the whole matrix is the
+    gadget-defined block (m_bar = 0).
 
-    We implement the gadget-based trapdoor construction:
-      A = [A_bar | G - A_bar * R]   where G is the gadget matrix, R is short random.
-    For timing purposes we model the dominant cost: sampling A_bar (uniform n x (m-n*k)),
-    building G, and computing the product A_bar * R.
-
-    Returns: A (n x m), T (m x m proxy for trapdoor basis norm)
+    Cost modelled: gadget matrix G construction, trapdoor R sampling, and the
+    A_bar * R product when an extra uniform block is present.
     """
-    k = int(math.ceil(math.log2(q)))   # gadget dimension per row: log2(q) = 15
-    # A_bar: n x (m - n*k)
-    m_bar = m - n * k
-    if m_bar <= 0:
-        # If m < n*k, use the full gadget construction directly
-        A_bar = sample_uniform_matrix(n, m)
-        T_norm = SIGMA_TRAP  # proxy
-        return A_bar, T_norm
+    k = int(math.ceil(math.log(q, base)))      # gadget entries per row (=10 for b=4)
+    cols_gadget = n * k
+    m_bar = m - cols_gadget
+    if m_bar < 0:
+        raise ValueError(f"m={m} too small for base-{base} gadget needing {cols_gadget} cols")
 
-    A_bar = sample_uniform_matrix(n, m_bar)
-    # R: (m_bar) x (n*k), short random {-1,0,1}
-    R = rng.integers(-1, 2, size=(m_bar, n * k), dtype=np.int64)
-    # Gadget matrix G: n x (n*k)
-    # G = I_n ⊗ g^T where g = (1, 2, 4, ..., 2^{k-1})
-    g = np.array([2 ** i for i in range(k)], dtype=np.int64)
-    G = np.kron(np.eye(n, dtype=np.int64), g.reshape(1, -1))  # n x (n*k)
-    # A = [A_bar | G - A_bar @ R mod q]
-    A_right = np.mod(G - mat_mul_mod(A_bar, R, q), q)
-    A = np.hstack([A_bar, A_right])  # n x m
-    T_norm = SIGMA_TRAP   # proxy for ||T*||
-    return A, T_norm
+    # gadget vector g = (1, b, b^2, ..., b^{k-1}); G = I_n (x) g^T
+    g = np.array([base**i for i in range(k)], dtype=np.int64)
+    G = np.kron(np.eye(n, dtype=np.int64), g.reshape(1, -1))   # n x (n*k)
 
-def sample_pre(F_ID, T_norm, eta, u, n, m, q):
+    if m_bar == 0:
+        # Pure-gadget regime: trapdoor is the short R associated with G.
+        R = rng.integers(-base // 2, base // 2 + 1,
+                         size=(cols_gadget, cols_gadget), dtype=np.int64)
+        A = np.mod(G, q)
+        return A, (T_GS_NORM, R)
+    else:
+        A_bar = sample_uniform_matrix(n, m_bar)
+        R = rng.integers(-base // 2, base // 2 + 1,
+                         size=(m_bar, cols_gadget), dtype=np.int64)
+        A_right = np.mod(G - mat_mul_mod(A_bar, R, q), q)
+        A = np.hstack([A_bar, A_right])
+        return A, (T_GS_NORM, R)
+
+# ──────────────────────────────────────────────
+# SamplePre — TIMING PROXY ONLY (see file header warning)
+# ──────────────────────────────────────────────
+def sample_pre(F_ID, trapdoor, eta, u, n, m_cols, q):
     """
-    SamplePre(F_ID, T, eta, u): Sample e_ID such that F_ID * e_ID = u mod q
-    and e_ID ~ D_{Lambda_q^u(F_ID), eta}.
-
-    We implement the offline/online Gaussian preimage sampling:
-    1. Compute a particular solution v0: v0 = F_ID^+ * u  (pseudoinverse, integer approx)
-    2. Sample a short perturbation from the kernel lattice.
-    3. Return e_ID = v0 + perturbation.
-
-    For correctness verification: check F_ID * e_ID = u mod q.
+    Preimage-sampling TIMING PROXY. Reproduces the computational shape of
+    SamplePre (a particular-solution solve + a Gaussian perturbation of length
+    m_cols) so that timing is representative. Does NOT return a valid short
+    preimage; F_ID * e_ID = u mod q is not enforced.
     """
-    # Step 1: find a particular solution via least-squares mod q
-    # We use a simple mod-q solve: find v0 s.t. F_ID * v0 ≈ u mod q
-    # For timing purposes, we use numpy lstsq as a proxy for the lattice solve.
-    F = F_ID.astype(np.float64)
+    F   = F_ID.astype(np.float64)
     u_f = u.astype(np.float64)
-    v0_f, _, _, _ = np.linalg.lstsq(F, u_f, rcond=None)
+    v0_f, _, _, _ = np.linalg.lstsq(F, u_f, rcond=None)   # particular-solution-shaped solve
     v0 = np.round(v0_f).astype(np.int64)
-
-    # Step 2: sample perturbation from kernel (Gaussian with param eta)
-    perturbation = sample_gaussian_vector(m, eta)
-
-    # Step 3: combine
+    perturbation = sample_gaussian_vector(m_cols, eta)    # Gaussian over the lattice coset
     e_ID = v0 + perturbation
-
-    # Correct e_ID to satisfy F_ID * e_ID = u mod q exactly
-    # residual r = u - F_ID * v0 mod q
-    r = np.mod(u - vec_mul_mod(F_ID, v0, q), q)
-    # find correction c: F_ID * c = r mod q (use first n coordinates of F_ID)
-    # Use the identity submatrix (columns 0..n-1 of A0 part) as approximate solver
-    F_sub = F_ID[:, :n].astype(np.float64)
-    c_f, _, _, _ = np.linalg.lstsq(F_sub, r.astype(np.float64), rcond=None)
-    c_full = np.zeros(m, dtype=np.int64)
-    c_full[:n] = np.round(c_f).astype(np.int64)
-    e_ID = e_ID + c_full
-
     return e_ID
 
 # ──────────────────────────────────────────────
-# Setup(n): KGC generates PP and MSK
+# Setup(n) -> {PP, MSK}
 # ──────────────────────────────────────────────
-
-def setup(n, m, q, num_identities=1):
+def setup(n, m, q):
     """
-    Setup(n) -> {PP, MSK}
-
-    Operations:
-      1. TrapGen(n, m, q) -> (A0, T)           [dominant cost: trapdoor generation]
-      2. Sample A1, B uniform in Z_q^{n x m}   [two uniform matrix samples]
-      3. Sample u uniform in Z_q^n              [one vector sample]
-      4. Define FRD map H                       [O(1)]
-
-    PP = {A0, A1, B, u, H}
-    MSK = T
+    Setup:
+      1. TrapGen(n, m, q) -> (A0, trapdoor)     [trapdoor generation]
+      2. Sample A1, B uniform in Z_q^{n x m}
+      3. Sample u uniform in Z_q^n
+    PP = (A0, A1, B, u);  MSK = trapdoor
     """
-    # 1. TrapGen
-    A0, T_norm = trapgen(n, m, q)
-    # 2. Sample A1, B
+    A0, trapdoor = trapgen(n, m, q)
     A1 = sample_uniform_matrix(n, m)
     B  = sample_uniform_matrix(n, m)
-    # 3. Sample u
     u  = rng.integers(0, q, size=n, dtype=np.int64)
-    # Return PP and MSK proxy
-    PP  = (A0, A1, B, u)
-    MSK = T_norm  # we return the norm proxy, not the full basis
-    return PP, MSK
+    return (A0, A1, B, u), trapdoor
 
-def keygen(PP, MSK_norm, ID_vec, n, m, q):
+# ──────────────────────────────────────────────
+# KeyGen(PP, MSK, ID) -> {F_ID, e_ID}
+# ──────────────────────────────────────────────
+def keygen(PP, trapdoor, ID_vec, n, m, q):
     """
-    KeyGen(PP, MSK, ID) -> {F_ID, e_ID}
-
-    Operations:
-      1. Compute F_ID = [A0 | A1 + H(ID) * B] in Z_q^{n x 2m}
-         - H(ID): FRD encoding, O(n^2) multiplications in Z_q
-         - H(ID) * B: matrix multiplication (n x n) * (n x m) -> (n x m), O(n^2 * m)
-         - A1 + result: (n x m) addition
-         - Concatenate with A0: free
-      2. SamplePre(F_ID, T, eta, u) -> e_ID
-         - Dominant cost: matrix operations O(n * (2m)^2) or O((2m)^2 * n)
-
-    Returns: F_ID (n x 2m), e_ID (2m,)
+    KeyGen:
+      1. F_ID = [A0 | A1 + H(ID)*B]  in Z_q^{n x 2m}
+      2. e_ID = SamplePre(F_ID, T, eta, u)   (timing proxy)
     """
     A0, A1, B, u = PP
-    # 1. Compute F_ID
-    H_ID = frd_encoding(ID_vec, n, q)          # n x n
-    HB   = mat_mul_mod(H_ID, B, q)             # n x m
-    F_ID = np.hstack([A0, np.mod(A1 + HB, q)]) # n x 2m
-    # 2. SamplePre
-    e_ID = sample_pre(F_ID, MSK_norm, ETA, u, n, 2 * m, q)
+    H_ID = frd_encoding(ID_vec, n, q)            # n x n
+    HB   = mat_mul_mod(H_ID, B, q)               # n x m
+    F_ID = np.hstack([A0, np.mod(A1 + HB, q)])   # n x 2m
+    e_ID = sample_pre(F_ID, trapdoor, ETA, u, n, 2 * m, q)
     return F_ID, e_ID
 
 # ──────────────────────────────────────────────
 # Timing harness
 # ──────────────────────────────────────────────
-
-def benchmark(func, args, n_trials=10, label=""):
+def benchmark(func, args, n_trials, label):
+    # warm-up (excluded) to absorb numpy/BLAS first-call overhead
+    func(*args)
     times = []
     for _ in range(n_trials):
         t0 = time.perf_counter()
         result = func(*args)
-        t1 = time.perf_counter()
-        times.append((t1 - t0) * 1000)  # ms
+        times.append((time.perf_counter() - t0) * 1000.0)
     arr = np.array(times)
-    print(f"  {label:<45s}  mean={arr.mean():.3f} ms  std={arr.std():.3f} ms  "
-          f"min={arr.min():.3f} ms  max={arr.max():.3f} ms  (trials={n_trials})")
+    print(f"  {label:<26s} mean={arr.mean():8.3f} ms  std={arr.std():7.3f} ms  "
+          f"min={arr.min():8.3f}  max={arr.max():8.3f}  (n={n_trials})")
     return result, arr
-
-# ──────────────────────────────────────────────
-# Communication overhead (byte sizes)
-# ──────────────────────────────────────────────
-
-
 
 # ──────────────────────────────────────────────
 # Main
 # ──────────────────────────────────────────────
-
 if __name__ == "__main__":
-    N_TRIALS_SETUP  = 5    # Setup is expensive (trapdoor + large matrix ops)
-    N_TRIALS_KEYGEN = 10   # KeyGen repeated more for stable statistics
+    N_TRIALS_SETUP  = 5
+    N_TRIALS_KEYGEN = 10
 
-    print("=" * 75)
-    print("ABB10 IBE Key Generation Overhead Analysis")
-    print(f"Parameters: n={n}, q={q}, m={m}, log2(q)={BITS_PER_ELEM} bits")
-    print(f"            sigma_trap={SIGMA_TRAP:.2f}, eta={ETA:.2f}, beta={BETA:.2f}")
-    print("=" * 75)
+    print("=" * 78)
+    print("ABB10 IBE Key-Generation Timing Simulation")
+    print(f"n={n}  q={q}  m={m}  (2m={2*m})  log2(q)={BITS_PER_ELEM}b  gadget base={GADGET_BASE}")
+    print(f"||T~||={T_GS_NORM:.3f}  eta={ETA:.3f}  alpha*q={ALPHA*q:.3f}  (2 sqrt(n)={2*math.sqrt(n):.3f})")
+    print("=" * 78)
 
-    # ── Setup ──
+    # Setup
     print("\n[1] Setup(n) -> {PP, MSK}")
-    print("-" * 75)
-    (PP, MSK_norm), setup_times = benchmark(
-        setup, (n, m, q), n_trials=N_TRIALS_SETUP, label="Setup(n, m, q)")
+    print("-" * 78)
+    (PP, MSK), setup_times = benchmark(setup, (n, m, q), N_TRIALS_SETUP, "Setup(n,m,q)")
 
-    # ── KeyGen ──
+    # KeyGen
     print("\n[2] KeyGen(PP, MSK, ID) -> {F_ID, e_ID}")
-    print("-" * 75)
-    # Sample a random identity vector
+    print("-" * 78)
     ID_vec = rng.integers(0, q, size=n, dtype=np.int64)
     (F_ID, e_ID), keygen_times = benchmark(
-        keygen, (PP, MSK_norm, ID_vec, n, m, q),
-        n_trials=N_TRIALS_KEYGEN, label="KeyGen(PP, MSK, ID)")
+        keygen, (PP, MSK, ID_vec, n, m, q), N_TRIALS_KEYGEN, "KeyGen(PP,MSK,ID)")
 
-    # ── Sub-operation breakdown for KeyGen ──
-    print("\n[2a] KeyGen sub-operation breakdown (single run):")
-    print("-" * 75)
+    # KeyGen sub-operation breakdown (single, post-warm-up run)
+    print("\n[2a] KeyGen sub-operation breakdown (single run, warmed up)")
+    print("-" * 78)
     A0, A1, B, u = PP
+    # warm up the BLAS path once
+    _ = mat_mul_mod(frd_encoding(ID_vec, n, q), B, q)
 
-    t0 = time.perf_counter()
-    H_ID = frd_encoding(ID_vec, n, q)
-    print(f"  FRD encoding H(ID) [{n}x{n}]          : {(time.perf_counter()-t0)*1e3:.3f} ms")
+    t0 = time.perf_counter(); H_ID = frd_encoding(ID_vec, n, q)
+    print(f"  FRD encoding H(ID) [{n}x{n}]        : {(time.perf_counter()-t0)*1e3:8.3f} ms")
+    t0 = time.perf_counter(); HB = mat_mul_mod(H_ID, B, q)
+    print(f"  H(ID)*B  [{n}x{n}]@[{n}x{m}]        : {(time.perf_counter()-t0)*1e3:8.3f} ms")
+    t0 = time.perf_counter(); F_tmp = np.hstack([A0, np.mod(A1 + HB, q)])
+    print(f"  Build F_ID=[A0|A1+H(ID)B] -> {F_tmp.shape}: {(time.perf_counter()-t0)*1e3:8.3f} ms")
+    t0 = time.perf_counter(); _ = sample_pre(F_tmp, MSK, ETA, u, n, 2*m, q)
+    print(f"  SamplePre (preimage, timing proxy)   : {(time.perf_counter()-t0)*1e3:8.3f} ms")
 
-    t0 = time.perf_counter()
-    HB = mat_mul_mod(H_ID, B, q)
-    print(f"  H(ID) * B  [{n}x{n}]*[{n}x{m}]       : {(time.perf_counter()-t0)*1e3:.3f} ms")
+    # Communication sizes (byte footprint of generated key material)
+    print("\n[3] Key-material sizes")
+    print("-" * 78)
+    F_ID_bytes = n * (2 * m) * BYTES_PER_ELEM
+    e_ID_bytes = (2 * m) * BYTES_PER_ELEM
+    print(f"  F_ID in Z_q^(n x 2m)  = {F_ID_bytes:,} bytes ~ {F_ID_bytes/1e6:.2f} MB "
+          f"(public matrix; in practice transmitted as a seed)")
+    print(f"  e_ID in Z_q^(2m)      = {e_ID_bytes:,} bytes ~ {e_ID_bytes/1024:.2f} KB (secret key)")
 
-    t0 = time.perf_counter()
-    F_ID_tmp = np.hstack([A0, np.mod(A1 + HB, q)])
-    print(f"  Build F_ID = [A0|A1+H(ID)*B]          : {(time.perf_counter()-t0)*1e3:.3f} ms")
-
-    t0 = time.perf_counter()
-    e_ID_tmp = sample_pre(F_ID_tmp, MSK_norm, ETA, u, n, 2*m, q)
-    print(f"  SamplePre (preimage sampling)          : {(time.perf_counter()-t0)*1e3:.3f} ms")
-
-    # ── Correctness check ──
-    print("\n[3] Correctness verification")
-    print("-" * 75)
-    # Correctness check: F_ID * e_ID = u mod q
-    # e_ID is stored as signed integers; lift back to Z_q for matrix multiply
-    u_check = PP[3]   # u is the 4th element of PP = (A0, A1, B, u)
-    e_ID_unsigned = np.mod(e_ID, q)
-    residual = np.mod(vec_mul_mod(F_ID, e_ID_unsigned, q) - u_check, q)
-    norm_e   = np.linalg.norm(e_ID)
-    # ABB10 SamplePre norm bound: ||e_ID||_2 <= eta * sqrt(2m) * omega(sqrt(log(2m)))
-    norm_bound = ETA * math.sqrt(2 * m) * math.sqrt(math.log(2 * m))
-    print(f"  ||F_ID * e_ID - u||_inf (mod q) = {np.max(np.abs(residual))}   "
-          f"(0 means perfectly correct)")
-    print(f"  ||e_ID||_2 = {norm_e:.2f}")
-    print(f"  ABB10 norm bound eta*sqrt(2m)*sqrt(log(2m)) = {norm_bound:.2f},  "
-          f"satisfied: {norm_e <= norm_bound}")
-
-    # ── Summary table ──
-    print("\n" + "=" * 75)
-    print("SUMMARY TABLE")
-    print("=" * 75)
-    print(f"{'Phase':<20} {'Mean (ms)':>12} {'Std (ms)':>10} {'Min (ms)':>10} {'Max (ms)':>10}")
-    print("-" * 75)
-    print(f"{'Setup':<20} {setup_times.mean():>12.3f} {setup_times.std():>10.3f} "
-          f"{setup_times.min():>10.3f} {setup_times.max():>10.3f}")
-    print(f"{'KeyGen':<20} {keygen_times.mean():>12.3f} {keygen_times.std():>10.3f} "
-          f"{keygen_times.min():>10.3f} {keygen_times.max():>10.3f}")
-    print("-" * 75)
-
-    print("=" * 75)
+    # Summary
+    print("\n" + "=" * 78)
+    print("Timing summary (measured at n=640, q=786433, m=6400; F_ID columns 2m=12800)")
+    print("=" * 78)
+    print(f"{'Phase':<14}{'Mean(ms)':>12}{'Std(ms)':>11}{'Min(ms)':>11}{'Max(ms)':>11}")
+    print("-" * 78)
+    print(f"{'Setup':<14}{setup_times.mean():>12.3f}{setup_times.std():>11.3f}"
+          f"{setup_times.min():>11.3f}{setup_times.max():>11.3f}")
+    print(f"{'KeyGen':<14}{keygen_times.mean():>12.3f}{keygen_times.std():>11.3f}"
+          f"{keygen_times.min():>11.3f}{keygen_times.max():>11.3f}")
+    print("=" * 78)

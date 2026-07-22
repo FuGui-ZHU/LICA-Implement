@@ -12,6 +12,11 @@ pragma solidity ^0.8.20;
  */
 contract SmartContract {
 
+    // Standard-LWE parameters used by the paper-level LICA artifacts.
+    uint256 private constant LICA_N = 640;
+    uint256 private constant LICA_M = 12800;
+    int256  private constant LICA_Q = 786433;
+
     // ─── Dilithium2 parameters (only those needed for norm check) ───────────────
     uint256 private constant DN      = 256;     // polynomial degree
     uint256 private constant DL      = 4;       // signature vector length l
@@ -117,8 +122,8 @@ contract SmartContract {
 
     // ─── LICA input helpers ──────────────────────────────────────────────────
     function generateLICAMock() public pure returns (LICAInput memory) {
-        uint256 n = 64;
-        uint256 m = 128;
+        uint256 n = LICA_N;
+        uint256 m = LICA_M;
         uint256 B = 16;
 
         int32[] memory z  = new int32[](n);
@@ -151,7 +156,7 @@ contract SmartContract {
         for (uint256 i = 0; i < d; i++) {
             h[i]  = int32(int256(i % 13));
             s2[i] = int32(int256(i % 7)) - 3;
-            hm[i] = int32((int256(h[i]) * int256(s2[i]) + 5) % 2053);
+            hm[i] = int32((int256(h[i]) * int256(s2[i]) + 5) % LICA_Q);
         }
         return LatticeInput(h, s2, hm);
     }
@@ -161,7 +166,7 @@ contract SmartContract {
         if (d == 0 || input.s2.length != d || input.hm.length != d)
             return (false, "INVALID_VECTOR_LENGTH");
 
-        int256  q      = 2053;
+        int256  q      = LICA_Q;
         uint256 betaSq = 1200000;
         uint256 normSq;
 

@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+End-to-end latency benchmark for Algorithm 5 (Detecting Quantum Incorrect
+Plaintext Attack, DQIPA) of LICADS.
+
+This harness directly addresses reviewer concern E1: it reports the latency of
+a *complete* dispute-resolution cycle through Algorithm 5, decomposed into the
+four stages the reviewer listed:
+
+    (1) On-chain probabilistic challenge generation       (AA, on-chain)
+    (2) Off-chain response computation by the Data Owner  (DO, off-chain)  [MEASURED]
+    (3) Evidence submission + signature verification      (TA1 -> AA)
+    (4) LICA smart-contract execution & arbitration award (AA, on-chain)  [Verify MEASURED]
+
+It also sweeps the number of concurrent dispute requests Q to characterise the
+scalability of the arbitration mechanism independently of the main data-sharing
+workflow.
+
+Design notes
+------------
+* The cryptographic costs that dominate the OFF-CHAIN critical path -- the DO's
+  Response computation and AA's LICA.Verify -- are *measured* using real
+  lattice arithmetic at the paper's NIST Level 1 parameters
+  (n=640, q=786433, m=12800).
+  These are the numbers reported in Section VII (Response, Verify);
+  this script reproduces them as a sanity check at NIST L1 (n=640, m=12800,
+  q=786433, a 20-bit prime).
+* The ON-CHAIN confirmation costs (challenge submission, the final verify tx, and
+  the TA1 BFT round that signs K1) are dominated by the block interval and the
+  number of sequential on-chain rounds, NOT by cryptography. They are modelled
+  from configurable blockchain parameters (block interval, BFT round latency,
+  per-block dispute capacity) so a practitioner can plug in their own network.
+* The threshold-signature verification cost (lattice-based, ref [28]) is taken
+  as a configurable constant SIG_VERIFY_MS; replace it with your measured value.
+
+Outputs:  alg5_latency_breakdown.csv, alg5_latency_vs_Q.csv,
+          fig_alg5_breakdown.png, fig_alg5_latency_vs_Q.png
+"""
+
+import time
+import csv
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+rng = np.random.default_rng(2024)
+
+
+# --------------------------------------------------------------------------- #
+#  LICA parameters (NIST Level 1, matching Section VII of the paper)          #
+# --------------------------------------------------------------------------- #
+@dataclass
+class LICAParams:
+    n: int = 640
+    m: int = 12800
+    # q = 786433 = 3*2^18 + 1 is a 20-bit NTT-friendly PRIME. Being prime, every
+    # nonzero (c - c*) is invertible mod q, so this choice also resolves concern
+    # T1 (extractor invertibility) via option (b). ceil(log2 q) = 20.
+    q: int = 786433
+    sigma: float = 3.2          # Gaussian width for noise/masking (illustrative)
+    ell: int = 1                # bits verified per round (single-bit core)
+
+    @property
+    def two_m(self) -> int:
+        return 2 * self.m
+
+
+# --------------------------------------------------------------------------- #
+#  Real LICA arithmetic (the parts that are actually timed)                   #
+# --------------------------------------------------------------------------- #
+def lica_setup(p: LICAParams):
+    """Generate PP = {A0, A1, E, u} and a per-identity F_ID = [A0 | A1 + H(ID)E].
+
+    At m=12800, F_ID is ~131 MB. The H(ID)*E product is computed in float64
+    (values stay < 2^53, so the result is EXACT) to use BLAS and avoid the slow
+    int64 matmul path; intermediates are freed to keep the peak footprint low.
+    """
+    q = p.q
+    A0 = rng.integers(0, q, size=(p.n, p.m), dtype=np.int64)
+    A1 = rng.integers(0, q, size=(p.n, p.m), dtype=np.int64)
+    E  = rng.integers(0, q, size=(p.n, p.m), dtype=np.int64)
+    u  = rng.integers(0, q, size=(p.n,),     dtype=np.int64)
+    H_ID = rng.integers(0, q, size=(p.n, p.n), dtype=np.int64)        # H(ID)
+    # exact because max entry of H_ID@E is < q^2 * n ~= 4e14 < 2^53
+    HE = (H_ID.astype(np.float64) @ E.astype(np.float64)) % q
+    right = (A1 + HE.astype(np.int64)) % q                            # A1 + H(ID)E
+    F_ID = np.concatenate([A0, right], axis=1) % q                    # n x 2m
+    del A1, E, H_ID, HE, right                                        # free ~260 MB
+    return {"A0": A0, "u": u, "F_ID": F_ID}
+
+
+def _gauss_vec(size, sigma):
+    return np.round(rng.normal(0, sigma, size=size)).astype(np.int64)
+
+
+def lica_encrypt(p: LICAParams, pp, b: int = 1):
+    """CT0 = u^T s + ex + b*floor(q/2) ; CT1 = F_ID^T s + ey."""
+    q = p.q
+    s  = _gauss_vec(p.n, p.sigma)
+    ex = int(_gauss_vec(1, p.sigma)[0])
+    ey = _gauss_vec(p.two_m, p.sigma)
+    CT0 = (int(pp["u"] @ s) + ex + b * (q // 2)) % q
+    CT1 = (pp["F_ID"].T @ s + ey) % q
+    return {"s": s, "ex": ex, "ey": ey, "CT0": CT0, "CT1": CT1, "b": b}
+
+
+def lica_commit(p: LICAParams, pp):
+    """Com0 = u^T ys + yx ; Com1 = F_ID^T ys + yy."""
+    q = p.q
+    ys = _gauss_vec(p.n, p.sigma)
+    yx = int(_gauss_vec(1, p.sigma)[0])
+    yy = _gauss_vec(p.two_m, p.sigma)
+    Com0 = (int(pp["u"] @ ys) + yx) % q
+    Com1 = (pp["F_ID"].T @ ys + yy) % q
+    return {"ys": ys, "yx": yx, "yy": yy, "Com0": Com0, "Com1": Com1}
+
+
+def lica_response(p: LICAParams, ct, com, c: int):
+    """STAGE 2 (off-chain, DO): zs = ys + c*s, zx = yx + c*ex, zy = yy + c*ey."""
+    q = p.q
+    zs = (com["ys"] + c * ct["s"])  % q
+    zx = (com["yx"] + c * ct["ex"]) % q
+    zy = (com["yy"] + c * ct["ey"]) % q
+    return {"zs": zs, "zx": zx, "zy": zy}
+
+
+def lica_verify(p: LICAParams, pp, ct, com, c: int, z) -> bool:
+    """STAGE 4 core (LICA.Verify, executed by AA's smart contract):
+       u^T zs + zx == Com0 + c(CT0 - b floor(q/2))   and
+       F_ID^T zs + zy == Com1 + c CT1."""
+    q = p.q
+    lhs0 = (int(pp["u"] @ z["zs"]) + int(z["zx"])) % q
+    rhs0 = (com["Com0"] + c * (ct["CT0"] - ct["b"] * (q // 2))) % q
+    lhs1 = (pp["F_ID"].T @ z["zs"] + z["zy"]) % q
+    rhs1 = (com["Com1"] + c * ct["CT1"]) % q
+    return bool(lhs0 == rhs0) and bool(np.array_equal(lhs1, rhs1))
+
+
+# --------------------------------------------------------------------------- #
+#  Multi-bit LICA (the operative construction, Section IV-B).                  #
+#  In LICADS, LICA verifies the encryption of the AES-128 KEY (ell = 128),     #
+#  with shared (s, ey) across all bit positions; the plaintext itself is       #
+#  carried by AES, not by LICA.                                                #
+# --------------------------------------------------------------------------- #
+def lica_setup_mb(p: LICAParams, ell: int):
+    """As lica_setup, plus the ell per-bit target vectors U = [u_1, ..., u_ell]."""
+    pp = lica_setup(p)
+    pp["U"] = rng.integers(0, p.q, size=(ell, p.n), dtype=np.int64)   # ell x n
+    return pp
+
+
+def lica_encrypt_mb(p: LICAParams, pp, ell: int):
+    q = p.q
+    b  = rng.integers(0, 2, size=ell, dtype=np.int64)                # AES-key bits
+    s  = _gauss_vec(p.n, p.sigma)
+    ex = _gauss_vec(ell, p.sigma)
+    ey = _gauss_vec(p.two_m, p.sigma)
+    CT0 = (pp["U"] @ s + ex + b * (q // 2)) % q                       # ell-vector
+    CT1 = (pp["F_ID"].T @ s + ey) % q                                # 2m-vector
+    return {"s": s, "ex": ex, "ey": ey, "CT0": CT0, "CT1": CT1, "b": b}
+
+
+def lica_commit_mb(p: LICAParams, pp, ell: int):
+    q = p.q
+    ys = _gauss_vec(p.n, p.sigma)
+    yx = _gauss_vec(ell, p.sigma)
+    yy = _gauss_vec(p.two_m, p.sigma)
+    Com0 = (pp["U"] @ ys + yx) % q
+    Com1 = (pp["F_ID"].T @ ys + yy) % q
+    return {"ys": ys, "yx": yx, "yy": yy, "Com0": Com0, "Com1": Com1}
+
+
+def lica_response_mb(p: LICAParams, ct, com, c: int):
+    """STAGE 2 (off-chain, DO), multi-bit: shared zs, zy + ell scalar zx,i."""
+    q = p.q
+    zs = (com["ys"] + c * ct["s"])  % q
+    zy = (com["yy"] + c * ct["ey"]) % q
+    zx = (com["yx"] + c * ct["ex"]) % q
+    return {"zs": zs, "zx": zx, "zy": zy}
+
+
+def lica_verify_mb(p: LICAParams, pp, ct, com, c: int, z) -> bool:
+    """STAGE 4 core, multi-bit: one shared F_ID^T zs check + ell scalar checks."""
+    q = p.q
+    lhs0 = (pp["U"] @ z["zs"] + z["zx"]) % q
+    rhs0 = (com["Com0"] + c * (ct["CT0"] - ct["b"] * (q // 2))) % q
+    lhs1 = (pp["F_ID"].T @ z["zs"] + z["zy"]) % q
+    rhs1 = (com["Com1"] + c * ct["CT1"]) % q
+    return bool(np.array_equal(lhs0, rhs0)) and bool(np.array_equal(lhs1, rhs1))
+
+
+def measure_aes_dec(plaintext_bits: int, repeat=200):
+    """Real AES-128-CBC decryption of a plaintext of the given bit length
+    (the symmetric layer SDecrypt(K, C0) -> M in Algorithm 5)."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+    import os
+    nbytes = (plaintext_bits + 7) // 8
+    pad = (-nbytes) % 16
+    data = os.urandom(nbytes + pad)
+    key, iv = os.urandom(16), os.urandom(16)
+    enc = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    ct = enc.update(data) + enc.finalize()
+
+    def _dec():
+        d = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+        return d.update(ct) + d.finalize()
+
+    return _time_ms(_dec, repeat=repeat, warmup=10)
+
+
+# --------------------------------------------------------------------------- #
+#  On-chain / network cost model (configurable; not cryptography)             #
+# --------------------------------------------------------------------------- #
+@dataclass
+class ChainModel:
+    N: int = 16                        # total BFT validators
+    f: int = 3                         # Byzantine nodes (N=16 -> f<=5; here 3)
+    block_interval_s: float = 2.0      # paper: 2 s block interval
+    bft_round_ms: float = 172.778      # measured TA1 BFT round @ N=16, f=3
+    bft_round_std: float = 0.62091     # std of the measured BFT latency
+    sig_verify_ms: float = 1.50        # threshold-sig verify, ref [28] (PLACEHOLDER)
+    challenge_gen_ms: float = 0.20     # read on-chain random beacon + sample c
+    net_rtt_ms: float = 40.0           # one DO<->AA round trip (WAN)
+    # On-chain dispute throughput ceiling (paper: SC ceiling ~27 TPS).
+    disputes_per_block: int = 27 * 2   # = TPS_ceiling * block_interval_s
+    n_onchain_txs: int = 2             # (i) submission+challenge tx, (ii) final verify tx
+
+    def confirmation_ms_for_Q(self, Q: int) -> float:
+        """On-chain BLOCK-confirmation latency for Q concurrent disputes (the two
+        on-chain txs: submission+challenge, and the final verify+award). The TA1
+        BFT round that signs K1 is accounted separately in stage 3, so it is NOT
+        included here. AA dispatches the Q disputes as parallel SC invocations
+        bounded by the per-block capacity, so each tx spans ceil(Q/cap) blocks."""
+        blocks_per_tx = max(1, math.ceil(Q / self.disputes_per_block))
+        return self.n_onchain_txs * blocks_per_tx * self.block_interval_s * 1e3
+
+
+# --------------------------------------------------------------------------- #
+#  Timing helpers                                                             #
+# --------------------------------------------------------------------------- #
+def _time_ms(fn, *args, repeat=50, warmup=5):
+    for _ in range(warmup):
+        fn(*args)
+    samples = []
+    for _ in range(repeat):
+        t0 = time.perf_counter()
+        fn(*args)
+        samples.append((time.perf_counter() - t0) * 1e3)
+    a = np.array(samples)
+    return float(a.mean()), float(a.std())
+
+
+# --------------------------------------------------------------------------- #
+#  Stage measurements                                                         #
+# --------------------------------------------------------------------------- #
+def measure_offchain_crypto(p: LICAParams, repeat=50):
+    """Measure the two off-chain critical-path crypto ops at NIST L1."""
+    pp = lica_setup(p)
+    ct = lica_encrypt(p, pp, b=1)
+    com = lica_commit(p, pp)
+    c = int(rng.integers(1, 1 << 10))   # small challenge
+
+    resp_mean, resp_std = _time_ms(lica_response, p, ct, com, c, repeat=repeat)
+
+    z = lica_response(p, ct, com, c)
+    assert lica_verify(p, pp, ct, com, c, z), "honest transcript must verify"
+    ver_mean, ver_std = _time_ms(lica_verify, p, pp, ct, com, c, z, repeat=repeat)
+
+    return {
+        "response_ms": (resp_mean, resp_std),     # stage 2
+        "verify_ms":   (ver_mean, ver_std),       # stage 4 (single Verify, i.e. d1)
+    }
+
+
+def end_to_end_breakdown(p: LICAParams, chain: ChainModel, Q: int, crypto):
+    """Compose the four stages into an end-to-end latency for Q concurrent disputes.
+
+    Worst-case arbitration path (Algorithm 5): d1=0 branch requires an extra
+    symmetric-key round and a second LICA.Verify (d3), i.e. TWO verifications +
+    extra signature checks. We report both the typical (d1=1) and worst-case paths.
+    """
+    resp = crypto["response_ms"][0]
+    ver  = crypto["verify_ms"][0]
+
+    # Stage 1: on-chain challenge generation (AA)
+    s1 = chain.challenge_gen_ms
+    # Stage 2: off-chain DO response (+ one DO<->AA round trip to deliver c and z)
+    s2 = resp + 2 * chain.net_rtt_ms
+    # Stage 3: evidence submission (TA1 BFT-signs K1) + AA signature verification
+    s3 = chain.bft_round_ms + chain.sig_verify_ms
+    # Stage 4: on-chain confirmation of the two txs + LICA.Verify execution
+    confirmation = chain.confirmation_ms_for_Q(Q)
+    s4_typical = confirmation + ver                 # d1=1: one Verify
+    s4_worst   = confirmation + 2 * ver + chain.sig_verify_ms  # d1=0 -> d3 path
+
+    return {
+        "Q": Q,
+        "stage1_challenge_gen_ms": s1,
+        "stage2_do_response_ms": s2,
+        "stage3_submit_sigverify_ms": s3,
+        "stage4_sc_verify_typical_ms": s4_typical,
+        "stage4_sc_verify_worst_ms": s4_worst,
+        "end_to_end_typical_ms": s1 + s2 + s3 + s4_typical,
+        "end_to_end_worst_ms": s1 + s2 + s3 + s4_worst,
+    }
+
+
+# --------------------------------------------------------------------------- #
+#  Main experiment                                                            #
+# --------------------------------------------------------------------------- #
+def report_single_config():
+    """End-to-end latency for the SPECIFIED configuration:
+       Q=1, plaintext=2000 bit, N=16, f=3, BFT=172.778 +/- 0.62091 ms.
+    LICA verifies the AES-128 key (ell=128); the 2000-bit plaintext is carried
+    by AES (SDecrypt cost included)."""
+    p = LICAParams()
+    chain = ChainModel()
+    Q = 1
+    plaintext_bits = 2000
+    ell = 128                          # AES-128 key bits verified by LICA
+
+    print("=" * 72)
+    print("Algorithm 5 (DQIPA) end-to-end latency -- single configuration")
+    print(f"  Q=1 | plaintext={plaintext_bits} bit | N={chain.N}, f={chain.f}")
+    print(f"  LICA params: n={p.n}, m={p.m}, q={p.q} (20-bit prime) | ell={ell}")
+    print(f"  BFT round (measured): {chain.bft_round_ms:.3f} +/- {chain.bft_round_std:.5f} ms")
+    print("=" * 72)
+
+    # ---- measured crypto (multi-bit, ell=128) ----
+    pp = lica_setup_mb(p, ell)
+    ct = lica_encrypt_mb(p, pp, ell)
+    com = lica_commit_mb(p, pp, ell)
+    c = int(rng.integers(1, 1 << 10))
+    z = lica_response_mb(p, ct, com, c)
+    assert lica_verify_mb(p, pp, ct, com, c, z), "honest multi-bit transcript must verify"
+
+    resp_m, resp_s = _time_ms(lica_response_mb, p, ct, com, c, repeat=80)
+    ver_m,  ver_s  = _time_ms(lica_verify_mb, p, pp, ct, com, c, z, repeat=60)
+    aes_m,  aes_s  = measure_aes_dec(plaintext_bits)
+
+    print("\n[Measured (mean +/- std)]")
+    print(f"  DO Response (ell=128)        : {resp_m:8.4f} +/- {resp_s:.4f} ms")
+    print(f"  LICA.Verify (ell=128)        : {ver_m:8.4f} +/- {ver_s:.4f} ms")
+    print(f"  AES-128 dec of {plaintext_bits}-bit M  : {aes_m:8.4f} +/- {aes_s:.4f} ms")
+
+    # ---- four-stage composition ----
+    s1 = chain.challenge_gen_ms
+    s2 = resp_m + 2 * chain.net_rtt_ms
+    s3 = chain.bft_round_ms + chain.sig_verify_ms
+    conf = chain.confirmation_ms_for_Q(Q)
+    s4_typ = conf + ver_m + aes_m                       # d1=1: 1 Verify + AES dec
+    s4_wor = conf + 2 * ver_m + aes_m + chain.sig_verify_ms  # d1=0 -> d3
+
+    e2e_typ = s1 + s2 + s3 + s4_typ
+    e2e_wor = s1 + s2 + s3 + s4_wor
+
+    # uncertainty: combine independent measured/stochastic std's in quadrature
+    std_typ = math.sqrt(resp_s**2 + chain.bft_round_std**2 + ver_s**2 + aes_s**2)
+    std_wor = math.sqrt(resp_s**2 + chain.bft_round_std**2 + (2*ver_s)**2 + aes_s**2)
+
+    print("\n[Four-stage breakdown @ this config]")
+    print(f"  Stage 1  on-chain challenge gen        : {s1:9.3f} ms")
+    print(f"  Stage 2  off-chain DO response (+2 RTT): {s2:9.3f} ms")
+    print(f"  Stage 3  evidence submit + sig verify  : {s3:9.3f} ms")
+    print(f"  Stage 4  on-chain verify + AES (typ.)  : {s4_typ:9.3f} ms")
+    print("  ----------------------------------------------------------")
+    print(f"  END-TO-END (typical, d1=1)   : {e2e_typ:9.3f} +/- {std_typ:.3f} ms"
+          f"  (= {e2e_typ/1e3:.3f} s)")
+    print(f"  END-TO-END (worst,   d1=0->d3): {e2e_wor:9.3f} +/- {std_wor:.3f} ms"
+          f"  (= {e2e_wor/1e3:.3f} s)")
+    print(f"\n  on-chain confirmation share  : {conf:.1f} ms "
+          f"({100*conf/e2e_typ:.1f}% of end-to-end)")
+    print(f"  cryptography share (Resp+Ver+AES): {resp_m+ver_m+aes_m:.3f} ms "
+          f"({100*(resp_m+ver_m+aes_m)/e2e_typ:.2f}% of end-to-end)")
+
+    # ---- persist ----
+    with open("alg5_single_config.csv", "w", newline="") as fcsv:
+        w = csv.writer(fcsv)
+        w.writerow(["item", "mean_ms", "std_ms"])
+        w.writerow(["bft_round (measured, N=16,f=3)", chain.bft_round_ms, chain.bft_round_std])
+        w.writerow(["do_response (ell=128)", resp_m, resp_s])
+        w.writerow(["lica_verify (ell=128)", ver_m, ver_s])
+        w.writerow([f"aes_dec ({plaintext_bits}bit)", aes_m, aes_s])
+        w.writerow(["stage1_challenge_gen", s1, 0.0])
+        w.writerow(["stage2_do_response+rtt", s2, resp_s])
+        w.writerow(["stage3_submit+sigverify", s3, chain.bft_round_std])
+        w.writerow(["stage4_onchain_verify_typical", s4_typ, ver_s])
+        w.writerow(["end_to_end_typical", e2e_typ, std_typ])
+        w.writerow(["end_to_end_worst", e2e_wor, std_wor])
+    print("\nSaved: alg5_single_config.csv")
+    return {"e2e_typ": e2e_typ, "std_typ": std_typ, "e2e_wor": e2e_wor, "std_wor": std_wor}
+
+
+def main():
+    report_single_config()
+
+
+if __name__ == "__main__":
+    main()

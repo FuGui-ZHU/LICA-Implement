@@ -35,5 +35,5 @@ cd ../../overhead-experiment
 uv sync
 uv run python ABB10/ABB10.py
 uv run python communication-cost/Comparison_of_communication_cost.py
-uv run python computational-cost/LICADA/LICA_Simulation.py
+uv run python computational-cost/LICADS/LICA_Simulation.py
 ```

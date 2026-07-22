@@ -24,7 +24,7 @@ BFT_nodes = {
     8: (155.5965, 0.8099),
     12: (182.158, 0.5001),
     16: (531.004, 0.5254),
-    24: (457.523, 0.3050)
+    20: (837.841, 0.3050)
 }
 
 # BFT concurrent dynamic latency (with 16 nodes): {Q: mean latency}

@@ -19,5 +19,5 @@ uv run python communication-cost/Comparison_of_communication_cost.py
 Run any computational-cost script directly as needed, for example:
 
 ```bash
-uv run python computational-cost/LICADA/LICA_Simulation.py
+uv run python computational-cost/LICADS/LICA_Simulation.py
 ```
